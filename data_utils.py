@@ -1,160 +1,162 @@
-# data_utils.py
-# NEW VERSION: Includes batch-downloading to avoid rate limits.
+"""Data pipeline: download prices, engineer features, scale and split.
+
+Run directly to build everything the training script needs:
+
+    python data_utils.py
+
+Downloads are cached in ``project_data/`` so the slow, rate-limited Yahoo
+Finance calls only happen once.
+"""
+
+import os
+import time
 
 import pandas as pd
 import yfinance as yf
-import os
-import technical_indicators as ti
 from sklearn.preprocessing import StandardScaler
-from config import * # Import all our settings
-import time
-import numpy as np
 
-def download_stock_data():
+import technical_indicators as ti
+from config import (
+    BENCHMARK_PATH, BENCHMARK_TICKER, END_DATE, OUTPUT_DIR, RAW_DATA_PATH,
+    START_DATE, TEST_DATA_PATH, TICKERS, TRAIN_DATA_PATH, TRAIN_TEST_SPLIT,
+)
+
+BATCH_SIZE = 10          # tickers per yfinance request
+BATCH_PAUSE_SECONDS = 30  # pause between requests to avoid rate limits
+
+
+def _close_prices(raw: pd.DataFrame, tickers: list) -> pd.DataFrame:
+    """Extract a (date x ticker) table of closing prices from a yfinance download.
+
+    Handles both the old flat-column and the newer MultiIndex output formats,
+    and prefers 'Adj Close' when yfinance provides it.
     """
-    Downloads and caches the 50 stock tickers IN BATCHES to avoid rate limits.
-    """
+    field = 'Adj Close' if 'Adj Close' in raw.columns.get_level_values(0) else 'Close'
+    prices = raw[field]
+    if isinstance(prices, pd.Series):  # single ticker, flat columns
+        prices = prices.to_frame(name=tickers[0])
+    prices.columns = [str(c) for c in prices.columns]
+    prices.index.name = 'Date'
+    return prices
+
+
+def download_stock_data() -> pd.DataFrame:
+    """Download (or load from cache) daily prices for every ticker in TICKERS."""
     if os.path.exists(RAW_DATA_PATH):
         print(f"Loading stock data from local cache: {RAW_DATA_PATH}")
         return pd.read_csv(RAW_DATA_PATH, index_col='Date', parse_dates=True)
-    
-    print("Starting batched download for all 50 tickers...")
-    
-    all_chunks = []
-    batch_size = 10  # 10 tickers per batch
-    num_batches = int(np.ceil(len(TICKERS) / batch_size))
-    ticker_batches = np.array_split(TICKERS, num_batches)
-    
-    for i, batch in enumerate(ticker_batches):
-        try:
-            print(f"  Downloading batch {i + 1}/{num_batches} ({len(batch)} tickers)...")
-            batch_tickers = list(batch) # Convert numpy array to list
-            
-            # Download the current batch
-            raw_data = yf.download(batch_tickers, start=START_DATE, end=END_DATE)
-            
-            if raw_data.empty:
-                raise Exception("No data returned for this batch")
-            
-            # Get the correct price column ('Adj Close' or 'Close')
-            if 'Adj Close' in raw_data.columns.get_level_values(0):
-                data_chunk = raw_data['Adj Close']
-            else:
-                data_chunk = raw_data['Close']
-            
-            # For batches of 1, yf returns a simple DataFrame. We need to select the tickers.
-            if len(batch_tickers) == 1:
-                data_chunk = data_chunk[batch_tickers]
-            
-            all_chunks.append(data_chunk)
-            
-            if i < num_batches - 1: # Don't wait after the last batch
-                print(f"  ...Success. Waiting 30 seconds to avoid rate limit...")
-                time.sleep(30) # Wait 30 seconds
-                
-        except Exception as e:
-            print(f"  --- FAILED to download batch {i + 1}: {e}")
-            print(f"  --- Skipping tickers: {list(batch)}")
 
-    if not all_chunks:
-        print("\nERROR: No stock data could be downloaded. Exiting.")
+    print(f"Starting batched download for {len(TICKERS)} tickers...")
+    batches = [TICKERS[i:i + BATCH_SIZE] for i in range(0, len(TICKERS), BATCH_SIZE)]
+    chunks = []
+
+    for i, batch in enumerate(batches, start=1):
+        try:
+            print(f"  Downloading batch {i}/{len(batches)} ({len(batch)} tickers)...")
+            raw = yf.download(batch, start=START_DATE, end=END_DATE, progress=False)
+            if raw.empty:
+                raise ValueError("no data returned")
+            chunks.append(_close_prices(raw, batch))
+        except Exception as e:  # keep going; a few missing tickers is fine
+            print(f"  FAILED batch {i}: {e}. Skipping {batch}")
+
+        if i < len(batches):
+            print(f"  Waiting {BATCH_PAUSE_SECONDS}s to avoid rate limits...")
+            time.sleep(BATCH_PAUSE_SECONDS)
+
+    if not chunks:
+        print("ERROR: no stock data could be downloaded.")
         return pd.DataFrame()
 
-    # Combine all downloaded chunks
-    all_data = pd.concat(all_chunks, axis=1)
-    
-    # Clean up any potential failed columns that might be all NaN
-    all_data.dropna(axis=1, how='all', inplace=True)
-    
+    all_data = pd.concat(chunks, axis=1).dropna(axis=1, how='all')
+    missing = sorted(set(TICKERS) - set(all_data.columns))
+    if missing:
+        print(f"  Note: {len(missing)} tickers unavailable and dropped: {missing}")
+
     all_data.to_csv(RAW_DATA_PATH)
-    print(f"\nStock data saved successfully to '{RAW_DATA_PATH}'")
+    print(f"Stock data saved to '{RAW_DATA_PATH}'")
     return all_data
 
-def download_benchmark_data():
-    """
-    Downloads and caches the Nifty 50 Index data.
-    Waits 30 seconds *before* downloading to be safe.
-    """
+
+def download_benchmark_data() -> pd.DataFrame:
+    """Download (or load from cache) the NIFTY 50 index as a one-column table."""
     if os.path.exists(BENCHMARK_PATH):
-        print(f"Loading benchmark data from local cache: {BENCHMARK_PATH}")
-        return pd.read_csv(BENCHMARK_PATH, index_col='Date', parse_dates=True)
-    
-    print("Waiting 30 seconds before downloading benchmark to be safe...")
-    time.sleep(30) # Wait 30 seconds before this new request
-    
-    print(f"Downloading benchmark ticker {BENCHMARK_TICKER}...")
+        return load_benchmark()
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    print(f"Downloading benchmark {BENCHMARK_TICKER}...")
     try:
-        data = yf.download(BENCHMARK_TICKER, start=START_DATE, end=END_DATE)
-        if data.empty: raise Exception("No data returned for benchmark.")
-        
-        if 'Adj Close' in data.columns:
-            benchmark_data = data[['Adj Close']]
-        else:
-            benchmark_data = data[['Close']]
-            
-        benchmark_data.to_csv(BENCHMARK_PATH)
-        print(f"Benchmark data saved successfully to '{BENCHMARK_PATH}'")
-        return benchmark_data
-        
+        raw = yf.download(BENCHMARK_TICKER, start=START_DATE, end=END_DATE, progress=False)
+        if raw.empty:
+            raise ValueError("no data returned")
+        benchmark = _close_prices(raw, [BENCHMARK_TICKER])
+        benchmark.to_csv(BENCHMARK_PATH)
+        print(f"Benchmark saved to '{BENCHMARK_PATH}'")
+        return benchmark
     except Exception as e:
         print(f"ERROR downloading benchmark data: {e}")
         return pd.DataFrame()
 
-def create_features(all_data):
-    """Creates features for the 50 stocks."""
+
+def load_benchmark() -> pd.DataFrame:
+    """Load the cached benchmark CSV.
+
+    Also understands files written by older versions of this project, where
+    yfinance's MultiIndex header produced two extra header rows.
+    """
+    df = pd.read_csv(BENCHMARK_PATH, index_col=0)
+    df = df[pd.to_datetime(df.index, errors='coerce', format='ISO8601').notna()]  # drop stray header rows
+    df.index = pd.to_datetime(df.index)
+    df.index.name = 'Date'
+    return df.apply(pd.to_numeric, errors='coerce').dropna(how='all').sort_index()
+
+
+def create_features(all_data: pd.DataFrame) -> pd.DataFrame:
+    """Compute RSI, SMA and Bollinger Bands for every stock (5 features each)."""
     print("Calculating technical indicators...")
-    signals_df = pd.DataFrame(index=all_data.index)
-    
-    # This might take a moment for 50 stocks
+    features = {}
     for ticker in all_data.columns:
-        signals_df[f'RSI_{ticker}'] = ti.calculate_rsi(all_data[ticker])
-        signals_df[f'SMA_{ticker}'] = ti.calculate_sma(all_data[ticker])
-        upper, middle, lower = ti.calculate_bbands(all_data[ticker])
-        signals_df[f'BB_Upper_{ticker}'] = upper
-        signals_df[f'BB_Middle_{ticker}'] = middle
-        signals_df[f'BB_Lower_{ticker}'] = lower
-    
-    print(f"Engineered {signals_df.shape[1]} total features.")
+        price = all_data[ticker]
+        upper, middle, lower = ti.calculate_bbands(price)
+        features[f'RSI_{ticker}'] = ti.calculate_rsi(price)
+        features[f'SMA_{ticker}'] = ti.calculate_sma(price)
+        features[f'BB_Upper_{ticker}'] = upper
+        features[f'BB_Middle_{ticker}'] = middle
+        features[f'BB_Lower_{ticker}'] = lower
+    signals_df = pd.DataFrame(features, index=all_data.index)
+    print(f"Engineered {signals_df.shape[1]} features.")
     return signals_df
 
-def process_and_save_data():
-    """Main function to run the full data pipeline for the stocks."""
-    if not os.path.exists(OUTPUT_DIR):
-        os.makedirs(OUTPUT_DIR)
-        
-    # Step 1: Download stock data (using new patient batching)
-    all_data = download_stock_data()
-    if all_data.empty: return
 
-    # Step 2: Create features
+def process_and_save_data() -> None:
+    """Run the full pipeline: download -> features -> split -> scale -> save."""
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    all_data = download_stock_data()
+    if all_data.empty:
+        return
+
     signals_df = create_features(all_data)
-    
-    # Step 3: Combine, clean, and split
-    final_df = all_data.join(signals_df)
-    final_df.dropna(inplace=True)
-    
+    final_df = all_data.join(signals_df).dropna()
+
+    # Chronological split -- never shuffle time series.
     train_size = int(len(final_df) * TRAIN_TEST_SPLIT)
     train_df = final_df.iloc[:train_size].copy()
     test_df = final_df.iloc[train_size:].copy()
-    
-    # Step 4: Scale features
-    # This will take a moment, it's a lot of data
-    print("Scaling features... This may take a moment.")
-    price_cols = [col for col in all_data.columns if col in TICKERS]
-    signal_cols = [col for col in signals_df.columns]
-    
-    scaler = StandardScaler()
-    scaler.fit(train_df[signal_cols])
-    
+
+    # Fit the scaler on training data only to avoid look-ahead leakage.
+    signal_cols = list(signals_df.columns)
+    scaler = StandardScaler().fit(train_df[signal_cols])
     train_df[signal_cols] = scaler.transform(train_df[signal_cols])
     test_df[signal_cols] = scaler.transform(test_df[signal_cols])
-    
-    # Step 5: Save final processed files
+
     train_df.to_csv(TRAIN_DATA_PATH)
     test_df.to_csv(TEST_DATA_PATH)
-    
-    print(f"Processed stock data saved to {TRAIN_DATA_PATH} and {TEST_DATA_PATH}")
+    print(f"Train: {train_df.index[0].date()} -> {train_df.index[-1].date()} ({len(train_df)} days)")
+    print(f"Test:  {test_df.index[0].date()} -> {test_df.index[-1].date()} ({len(test_df)} days)")
+    print(f"Saved to {TRAIN_DATA_PATH} and {TEST_DATA_PATH}")
+
 
 if __name__ == "__main__":
-    process_and_save_data()  # Runs the main pipeline for stocks
-    download_benchmark_data()  # Also downloads the benchmark data
+    process_and_save_data()
+    download_benchmark_data()
